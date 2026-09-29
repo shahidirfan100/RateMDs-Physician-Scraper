@@ -10,6 +10,10 @@ storage
 
 # installed files
 node_modules
+*.log
+
+# local development input
+INPUT.json
 
 # git folder
 .git

@@ -1,21 +1,28 @@
-import { Actor } from 'apify';
-import log from '@apify/log';
-import { gotScraping } from 'crawlee';
 import { readFile } from 'node:fs/promises';
+
+import { Actor, log } from 'apify';
+import { chromium } from 'patchright';
 
 const BASE_URL = 'https://www.ratemds.com';
 const DEFAULT_RESULTS_WANTED = 20;
 const DEFAULT_MAX_PAGES = 10;
-const DEFAULT_RETRIES = 2;
+const MAX_SESSION_RETRIES = 3;
+const NAVIGATION_TIMEOUT_MS = 90_000;
+const PAYLOAD_TIMEOUT_MS = 45_000;
+const DEFAULT_PROXY_CONFIGURATION = {
+    useApifyProxy: true,
+    apifyProxyGroups: ['RESIDENTIAL'],
+    apifyProxyCountry: 'US',
+};
+const BLOCKED_RESOURCE_TYPES = new Set(['image', 'font', 'media']);
+const BLOCKED_REQUEST_PATTERN = /(doubleclick\.net|googletagmanager\.com|google-analytics\.com|googlesyndication\.com|googleadservices\.com|amazon-adsystem\.com|pubmatic\.com|rubiconproject\.com|openx\.net|adnxs\.com|casalemedia\.com|adlightning\.com|adsrvr\.org|the-ozone-project\.com|openwebmp\.com|yellowblue\.io|ay\.delivery|htplayground\.com|hotjar\.com|clarity\.ms|facebook\.net|scorecardresearch\.com|moatads\.com|agkn\.com|criteo\.com|taboola\.com|outbrain\.com|adform\.net|smartadserver\.com|bidswitch\.net|sharethrough\.com|yieldmo\.com|triplelift\.com|teads\.tv|1rx\.io|3lift\.com)/i;
 
-const USER_AGENTS = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:147.0) Gecko/20100101 Firefox/147.0',
-    'Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0',
-];
+const strOrNull = (value) => {
+    if (value === undefined || value === null) return null;
+    const normalized = String(value).trim();
+    return normalized.length > 0 ? normalized : null;
+};
 
-const randomInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
-const hasOwnProperties = (value) => Boolean(value && typeof value === 'object' && Object.keys(value).length > 0);
 const sanitizeInputObject = (value) => {
     if (!value || typeof value !== 'object') return {};
     const cleaned = {};
@@ -48,10 +55,18 @@ const toAbs = (href) => {
     }
 };
 
-const strOrNull = (value) => {
-    if (value === undefined || value === null) return null;
-    const normalized = String(value).trim();
-    return normalized.length > 0 ? normalized : null;
+const normalizeRateMdsUrl = (href) => {
+    const absolute = toAbs(href);
+    if (!absolute) return null;
+
+    try {
+        const url = new URL(absolute);
+        // The apex host 302-redirects to www and drops the query string, so canonicalize to www.
+        if (url.hostname.toLowerCase() === 'ratemds.com') url.hostname = 'www.ratemds.com';
+        return url.href;
+    } catch {
+        return null;
+    }
 };
 
 const toInt = (value) => {
@@ -66,17 +81,38 @@ const toFloat = (value) => {
 
 const boolOrNull = (value) => (typeof value === 'boolean' ? value : null);
 
+const normalizeSearchToken = (value) => {
+    const normalized = strOrNull(value);
+    return normalized ? normalized.toLowerCase().replace(/[^a-z0-9]+/g, '') : null;
+};
+
+const doctorMatchesSpecialty = (doctor, requestedSpecialty) => {
+    const expected = normalizeSearchToken(requestedSpecialty);
+    if (!expected) return true;
+
+    const actualValues = [
+        doctor?.specialty,
+        doctor?.specialty_slug,
+        doctor?.specialty_name,
+        doctor?.vanity_specialty,
+    ].flatMap((value) => (Array.isArray(value) ? value : [value]))
+        .map(normalizeSearchToken)
+        .filter(Boolean);
+
+    return actualValues.includes(expected);
+};
+
 const normalizeStartUrls = (input) => {
     const urls = [];
     const add = (value) => {
         if (!value) return;
         if (typeof value === 'string') {
-            const abs = toAbs(value);
+            const abs = normalizeRateMdsUrl(value);
             if (abs) urls.push(abs);
             return;
         }
         if (typeof value === 'object' && typeof value.url === 'string') {
-            const abs = toAbs(value.url);
+            const abs = normalizeRateMdsUrl(value.url);
             if (abs) urls.push(abs);
         }
     };
@@ -88,15 +124,16 @@ const normalizeStartUrls = (input) => {
     if (!urls.length) {
         const fallback = new URL('/best-doctors/', BASE_URL);
         if (strOrNull(input.specialty)) fallback.searchParams.set('specialty', String(input.specialty).trim());
-        if (strOrNull(input.location)) fallback.searchParams.set('location', String(input.location).trim());
+        // RateMDs filters listing pages with `city`, not `location`.
+        if (strOrNull(input.location)) fallback.searchParams.set('city', String(input.location).trim());
         urls.push(fallback.href);
     }
 
     return [...new Set(urls)];
 };
 
-const extractDoctorListProps = (html) => {
-    const match = html.match(/window\.DATA\.doctor_list_props\s*=\s*JSON\.parse\("([\s\S]*?)"\);/);
+const extractDoctorListProps = (text) => {
+    const match = text.match(/window\.DATA\.doctor_list_props\s*=\s*JSON\.parse\("([\s\S]*?)"\);/);
     if (!match) return null;
 
     try {
@@ -263,7 +300,7 @@ const buildDoctorRecord = ({ doctor, listPageUrl, page, pageRank, totalPages, to
     const province = strOrNull(location?.city?.province_name) || strOrNull(location?.city?.province_slug)?.toUpperCase();
     const country = strOrNull(location?.city?.country_name) || strOrNull(location?.city?.country_slug)?.toUpperCase();
     const specialtySlug = strOrNull(doctor?.specialty);
-    const specialtyMeta = specialtySlug ? specialtyMap.get(specialtySlug) : null;
+    const specialtyMeta = specialtySlug ? specialtyMap.get(specialtySlug.toLowerCase()) : null;
 
     return {
         name: strOrNull(doctor?.full_name || doctor?.name),
@@ -328,70 +365,125 @@ const buildDoctorRecord = ({ doctor, listPageUrl, page, pageRank, totalPages, to
     };
 };
 
-const fetchBody = async ({ url, proxyConfiguration, acceptHeader, referer }) => {
-    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
-    const userAgent = USER_AGENTS[randomInt(0, USER_AGENTS.length - 1)];
+const delay = (ms) => new Promise((resolve) => {
+    setTimeout(resolve, ms);
+});
 
-    const response = await gotScraping({
-        url,
-        proxyUrl,
-        throwHttpErrors: false,
-        timeout: { request: 45_000 },
-        retry: { limit: 0 },
-        headers: {
-            'user-agent': userAgent,
-            accept: acceptHeader,
-            'accept-language': 'en-US,en;q=0.9',
-            referer,
-            'cache-control': 'no-cache',
-            pragma: 'no-cache',
-        },
-    });
-
-    if (response.statusCode >= 400) {
-        throw new Error(`HTTP ${response.statusCode} for ${url}`);
-    }
-
-    return response.body;
+const toProxyOption = (proxyUrl) => {
+    const parsed = new URL(proxyUrl);
+    return {
+        server: `${parsed.protocol}//${parsed.host}`,
+        username: decodeURIComponent(parsed.username),
+        password: decodeURIComponent(parsed.password),
+    };
 };
 
-const fetchWithRetries = async ({ url, proxyConfiguration, acceptHeader, referer, retries = DEFAULT_RETRIES }) => {
-    let attempt = 0;
-    while (attempt <= retries) {
-        try {
-            return await fetchBody({ url, proxyConfiguration, acceptHeader, referer });
-        } catch (error) {
-            if (attempt >= retries) throw error;
-            log.warning(`Request retry ${attempt + 1}/${retries} for ${url}: ${error.message}`);
-            await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
-            attempt += 1;
-        }
-    }
-    throw new Error(`Failed to fetch ${url}`);
-};
-
-const fetchSpecialtyMap = async (proxyConfiguration) => {
-    const specialtyMap = new Map();
-    const endpoint = `${BASE_URL}/api/specialty/`;
+const loadInput = async () => {
+    const runtimeInput = sanitizeInputObject((await Actor.getInput()) ?? {});
+    if (Actor.isAtHome() || hasSearchCriteria(runtimeInput)) return runtimeInput;
 
     try {
-        const body = await fetchWithRetries({
-            url: endpoint,
-            proxyConfiguration,
-            acceptHeader: 'application/json, text/plain, */*',
-            referer: `${BASE_URL}/`,
-            retries: 1,
+        const rawInputFile = (await readFile('INPUT.json', 'utf8')).replace(/^\uFEFF/, '');
+        const localFallback = sanitizeInputObject(JSON.parse(rawInputFile));
+        return { ...localFallback, ...runtimeInput };
+    } catch {
+        return runtimeInput;
+    }
+};
+
+const createProxyConfiguration = async (input) => {
+    const provided = input.proxyConfiguration && typeof input.proxyConfiguration === 'object'
+        ? input.proxyConfiguration
+        : {};
+    const hasCustomProxyUrls = Array.isArray(provided.proxyUrls) && provided.proxyUrls.length > 0;
+
+    if (hasCustomProxyUrls) {
+        return { configuration: await Actor.createProxyConfiguration({ proxyUrls: provided.proxyUrls }), source: 'custom' };
+    }
+
+    if (Actor.isAtHome() && provided.useApifyProxy !== false) {
+        const configuration = await Actor.createProxyConfiguration({
+            useApifyProxy: true,
+            apifyProxyGroups: provided.apifyProxyGroups ?? DEFAULT_PROXY_CONFIGURATION.apifyProxyGroups,
+            apifyProxyCountry: provided.apifyProxyCountry ?? DEFAULT_PROXY_CONFIGURATION.apifyProxyCountry,
         });
-        const payload = JSON.parse(body);
+        return { configuration, source: 'apify-proxy' };
+    }
+
+    return { configuration: undefined, source: 'none' };
+};
+
+const openSession = async ({ proxyConfiguration }) => {
+    const sessionId = `ratemds_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl(sessionId) : undefined;
+    const browser = await chromium.launch({
+        headless: true,
+        ...(proxyUrl ? { proxy: toProxyOption(proxyUrl) } : {}),
+    });
+    const context = await browser.newContext();
+
+    await context.route('**/*', (route) => {
+        const resourceType = route.request().resourceType();
+        if (BLOCKED_RESOURCE_TYPES.has(resourceType)) return route.abort();
+        if (BLOCKED_REQUEST_PATTERN.test(route.request().url())) return route.abort();
+        return route.continue();
+    });
+
+    const page = await context.newPage();
+    return { browser, context, page, sessionId };
+};
+
+const waitForPayloadScript = async (page, timeoutMs) => {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+        try {
+            const found = await page.evaluate(
+                () => [...document.querySelectorAll('script')]
+                    .some((script) => script.textContent.includes('window.DATA.doctor_list_props')),
+            );
+            if (found) return true;
+        } catch {
+            // Navigation or challenge reload in progress; retry.
+        }
+        await delay(1000);
+    }
+    return false;
+};
+
+const extractPayloadFromPage = async (page) => {
+    const scriptText = await page.evaluate(() => {
+        const script = [...document.querySelectorAll('script')]
+            .find((element) => element.textContent.includes('window.DATA.doctor_list_props'));
+        return script ? script.textContent : null;
+    });
+    if (!scriptText) return null;
+
+    return parsePagePayload(extractDoctorListProps(scriptText));
+};
+
+const fetchListingPage = async (page, listUrl) => {
+    await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+    const ready = await waitForPayloadScript(page, PAYLOAD_TIMEOUT_MS);
+    if (!ready) return null;
+
+    return extractPayloadFromPage(page);
+};
+
+const fetchSpecialtyMap = async (session) => {
+    const specialtyMap = new Map();
+    try {
+        const response = await session.context.request.get(`${BASE_URL}/api/specialty/`, { timeout: NAVIGATION_TIMEOUT_MS });
+        if (!response.ok()) {
+            log.warning(`Could not load /api/specialty/ metadata: HTTP ${response.status()}`);
+            return specialtyMap;
+        }
+        const payload = await response.json();
         for (const item of payload?.results ?? []) {
             const slug = strOrNull(item?.slug);
             if (!slug) continue;
-            specialtyMap.set(slug, {
-                id: toInt(item?.id),
-                name: strOrNull(item?.name),
-            });
+            specialtyMap.set(slug.toLowerCase(), { id: toInt(item?.id), name: strOrNull(item?.name) });
         }
-        log.info(`Loaded specialty metadata for ${specialtyMap.size} specialties from /api/specialty/.`);
+        log.info(`Loaded specialty metadata for ${specialtyMap.size} specialties.`);
     } catch (error) {
         log.warning(`Could not load /api/specialty/ metadata: ${error.message}`);
     }
@@ -399,74 +491,57 @@ const fetchSpecialtyMap = async (proxyConfiguration) => {
     return specialtyMap;
 };
 
-const loadEffectiveInput = async () => {
-    const runtimeInput = sanitizeInputObject((await Actor.getInput()) ?? {});
-
-    let fallbackInput = sanitizeInputObject((await Actor.getValue('INPUT')) ?? {});
-    if (!hasSearchCriteria(fallbackInput)) {
-        try {
-            const rawInputFile = (await readFile('INPUT.json', 'utf8')).replace(/^\uFEFF/, '');
-            const localFallback = sanitizeInputObject(JSON.parse(rawInputFile));
-            fallbackInput = { ...localFallback, ...fallbackInput };
-        } catch {
-            // Ignore when INPUT.json is not available.
-        }
-    }
-
-    if (hasSearchCriteria(runtimeInput)) {
-        return { input: runtimeInput, source: 'runtime' };
-    }
-
-    if (hasSearchCriteria(fallbackInput)) {
-        return {
-            input: { ...fallbackInput, ...runtimeInput },
-            source: hasOwnProperties(runtimeInput) ? 'runtime + INPUT.json fallback' : 'INPUT.json fallback',
-        };
-    }
-
-    if (hasOwnProperties(runtimeInput)) {
-        return { input: runtimeInput, source: 'runtime' };
-    }
-
-    if (hasOwnProperties(fallbackInput)) {
-        return { input: fallbackInput, source: 'INPUT.json fallback' };
-    }
-
-    return { input: {}, source: 'empty' };
-};
-
 await Actor.init();
 
+let session = null;
+
 try {
-    const { input, source: inputSource } = await loadEffectiveInput();
+    const input = await loadInput();
+    if (!hasSearchCriteria(input)) {
+        throw new Error('Provide a startUrl or a specialty/location to search RateMDs.');
+    }
+
     const resultsWanted = Math.max(1, toInt(input.results_wanted) ?? DEFAULT_RESULTS_WANTED);
     const configuredMaxPages = Math.max(1, toInt(input.max_pages) ?? DEFAULT_MAX_PAGES);
     const minimumPagesForTarget = Math.max(1, Math.ceil(resultsWanted / 10));
     const maxPages = Math.max(configuredMaxPages, minimumPagesForTarget);
     const startUrls = normalizeStartUrls(input);
 
-    const proxyConfiguration = input.proxyConfiguration
-        ? await Actor.createProxyConfiguration({ ...input.proxyConfiguration })
-        : undefined;
+    const { configuration: proxyConfiguration, source: proxySource } = await createProxyConfiguration(input);
 
-    log.info('Starting RateMDs API-based extractor via got-scraping.', {
-        inputSource,
+    log.info('Starting RateMDs listing extractor via patchright.', {
         startUrls,
         resultsWanted,
         configuredMaxPages,
         minimumPagesForTarget,
         maxPages,
-        extractionSource: 'window.DATA.doctor_list_props (embedded JSON payload)',
-        auxiliaryApiEndpoints: ['/api/specialty/', '/api/banner/'],
-        browserNeeded: false,
+        extractionSource: 'window.DATA.doctor_list_props (rendered listing payload)',
+        auxiliaryApiEndpoints: ['/api/specialty/'],
+        proxySource,
+        browserNeeded: true,
     });
 
-    const specialtyMap = await fetchSpecialtyMap(proxyConfiguration);
+    session = await openSession({ proxyConfiguration });
+    const specialtyMap = await fetchSpecialtyMap(session);
 
     let pushedCount = 0;
     let duplicateCount = 0;
+    let sawValidListingResponse = false;
+    let listingFailure = null;
     const pushedKeys = new Set();
     const visitedListUrls = new Set();
+
+    const closeSession = async () => {
+        if (!session) return;
+        const current = session;
+        session = null;
+        await current.browser.close().catch(() => {});
+    };
+
+    const rotateSession = async () => {
+        await closeSession();
+        session = await openSession({ proxyConfiguration });
+    };
 
     for (const startUrl of startUrls) {
         if (pushedCount >= resultsWanted) break;
@@ -480,33 +555,57 @@ try {
             if (visitedListUrls.has(listUrl)) break;
             visitedListUrls.add(listUrl);
 
-            let html;
-            try {
-                html = await fetchWithRetries({
-                    url: listUrl,
-                    proxyConfiguration,
-                    acceptHeader: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                    referer: `${BASE_URL}/`,
-                });
-            } catch (error) {
-                log.error(`Failed to fetch list page: ${listUrl}`, { error: error.message });
+            let pagePayload = null;
+            let lastError = null;
+            for (let attempt = 0; attempt <= MAX_SESSION_RETRIES; attempt += 1) {
+                try {
+                    if (!session) session = await openSession({ proxyConfiguration });
+                    pagePayload = await fetchListingPage(session.page, listUrl);
+                } catch (error) {
+                    lastError = error;
+                }
+
+                if (pagePayload) break;
+                if (attempt >= MAX_SESSION_RETRIES) break;
+
+                log.warning(
+                    `No usable physician payload for ${listUrl} (attempt ${attempt + 1}/${MAX_SESSION_RETRIES + 1}); rotating proxy session.${lastError ? ` Last error: ${lastError.message}` : ''}`,
+                );
+                await rotateSession();
+            }
+
+            if (!pagePayload) {
+                listingFailure = lastError ?? new Error(`No usable physician listing payload for ${listUrl}`);
+                log.error(`RateMDs did not return a usable physician listing for ${listUrl}.`);
                 break;
             }
 
-            const doctorListProps = extractDoctorListProps(html);
-            const pagePayload = parsePagePayload(doctorListProps);
-            if (!pagePayload) {
-                log.warning(`Doctor payload was not found on ${listUrl}`);
+            const requestedSpecialty = currentUrl.searchParams.get('specialty');
+            const mismatchedSpecialties = requestedSpecialty
+                ? pagePayload.doctors.filter((doctor) => !doctorMatchesSpecialty(doctor, requestedSpecialty)).length
+                : 0;
+            if (mismatchedSpecialties > 0) {
+                listingFailure = new Error(`Listing specialty mismatch for ${listUrl}`);
+                log.warning(
+                    `Rejected listing payload for ${listUrl}; `
+                    + `requested specialty=${requestedSpecialty}, mismatched records=${mismatchedSpecialties}/${pagePayload.doctors.length}`,
+                );
                 break;
             }
-            if (!Array.isArray(pagePayload.doctors) || pagePayload.doctors.length === 0) {
+
+            sawValidListingResponse = true;
+            if (pagePayload.doctors.length === 0) {
                 log.info(`No doctors found on ${listUrl}`);
                 break;
             }
 
-            const pageNumber = pagePayload.currentPage ?? nextPage;
-            const totalPages = pagePayload.totalPages ?? pageNumber;
-            const totalResults = pagePayload.totalResults;
+            const {
+                currentPage,
+                totalPages: payloadTotalPages,
+                totalResults,
+            } = pagePayload;
+            const pageNumber = currentPage ?? nextPage;
+            const totalPages = payloadTotalPages ?? pageNumber;
 
             for (let i = 0; i < pagePayload.doctors.length; i += 1) {
                 if (pushedCount >= resultsWanted) break;
@@ -542,7 +641,13 @@ try {
         }
     }
 
+    if (pushedCount === 0 && !sawValidListingResponse && listingFailure) {
+        log.error(`RateMDs did not return a usable physician listing response: ${listingFailure.message}`);
+        throw listingFailure;
+    }
+
     log.info(`Finished. Pushed ${pushedCount} unique records. Skipped ${duplicateCount} duplicate records.`);
 } finally {
+    if (session) await session.browser.close().catch(() => {});
     await Actor.exit();
 }

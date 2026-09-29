@@ -45,10 +45,14 @@
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "description": "Use Apify Proxy for reliable scraping.",
+      "description": "RateMDs serves its physician listings only to supported regions, so US residential proxy is used by default. Keep Apify Proxy enabled unless you provide your own US/Canada residential proxy URLs.",
       "editor": "proxy",
       "default": {
-        "useApifyProxy": false
+        "useApifyProxy": true,
+        "apifyProxyGroups": [
+          "RESIDENTIAL"
+        ],
+        "apifyProxyCountry": "US"
       }
     }
   },

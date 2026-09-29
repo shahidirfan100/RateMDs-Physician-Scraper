@@ -37,10 +37,10 @@ Identify providers by specialty and location for outreach pipelines. Use profile
 |-----------|------|----------|---------|-------------|
 | `startUrl` | String | No | — | Specific RateMDs listing URL to start from. |
 | `specialty` | String | No | — | Specialty keyword used to build listing URL when `startUrl` is not provided. |
-| `location` | String | No | — | Location keyword used to build listing URL when `startUrl` is not provided. |
+| `location` | String | No | — | City used to filter the listing when `startUrl` is not provided. |
 | `results_wanted` | Integer | No | `20` | Target number of physician profiles to collect. Minimum is `20`. |
 | `max_pages` | Integer | No | `10` | Maximum listing pages to process per run. |
-| `proxyConfiguration` | Object | No | Residential proxy preset | Proxy settings for higher reliability at scale. |
+| `proxyConfiguration` | Object | No | Apify Residential (US) | Proxy settings. Apify Residential proxy in the US is used by default because the site only serves its listing pages to supported regions. |
 
 ---
 
@@ -203,16 +203,21 @@ Run higher-volume collection for deeper analysis.
 
 ### Proxy Configuration
 
-For reliable high-volume collection:
+RateMDs returns its physician listings only to supported regions, so the actor uses
+Apify Residential proxy in the US by default:
 
 ```json
 {
   "proxyConfiguration": {
     "useApifyProxy": true,
-    "apifyProxyGroups": ["RESIDENTIAL"]
+    "apifyProxyGroups": ["RESIDENTIAL"],
+    "apifyProxyCountry": "US"
   }
 }
 ```
+
+Provide your own US or Canada residential proxy URLs through `proxyConfiguration.proxyUrls`
+only if you do not want to use Apify Proxy.
 
 ---
 
