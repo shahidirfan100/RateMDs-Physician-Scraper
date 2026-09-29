@@ -9,6 +9,8 @@ const DEFAULT_MAX_PAGES = 10;
 const MAX_SESSION_RETRIES = 3;
 const NAVIGATION_TIMEOUT_MS = 90_000;
 const PAYLOAD_TIMEOUT_MS = 45_000;
+const HTTP_TIMEOUT_MS = 30_000;
+const HTTP_CONCURRENCY = 5;
 const DEFAULT_PROXY_CONFIGURATION = {
     useApifyProxy: true,
     apifyProxyGroups: ['RESIDENTIAL'],
@@ -469,6 +471,32 @@ const fetchListingPage = async (page, listUrl) => {
     return extractPayloadFromPage(page);
 };
 
+const fetchListingPageViaHttp = async (context, listUrl) => {
+    try {
+        const response = await context.request.get(listUrl, { timeout: HTTP_TIMEOUT_MS });
+        if (response.status() !== 200) return null;
+        const html = await response.text();
+        return parsePagePayload(extractDoctorListProps(html));
+    } catch {
+        return null;
+    }
+};
+
+const mapWithConcurrency = async (items, limit, mapper) => {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workerCount = Math.min(limit, items.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < items.length) {
+            const index = cursor;
+            cursor += 1;
+            results[index] = await mapper(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+};
+
 const fetchSpecialtyMap = async (session) => {
     const specialtyMap = new Map();
     try {
@@ -528,8 +556,8 @@ try {
     let duplicateCount = 0;
     let sawValidListingResponse = false;
     let listingFailure = null;
+    let sessionCleared = false;
     const pushedKeys = new Set();
-    const visitedListUrls = new Set();
 
     const closeSession = async () => {
         if (!session) return;
@@ -541,103 +569,154 @@ try {
     const rotateSession = async () => {
         await closeSession();
         session = await openSession({ proxyConfiguration });
+        sessionCleared = false;
+    };
+
+    const ensureSession = async () => {
+        if (!session) {
+            session = await openSession({ proxyConfiguration });
+            sessionCleared = false;
+        }
+        return session;
+    };
+
+    const browserGetPayload = async (listUrl) => {
+        const current = await ensureSession();
+        const payload = await fetchListingPage(current.page, listUrl).catch(() => null);
+        if (payload) sessionCleared = true;
+        return payload;
+    };
+
+    const httpGetPayload = async (listUrl) => {
+        if (!sessionCleared) return null;
+        return fetchListingPageViaHttp(session.context, listUrl);
+    };
+
+    const processPayload = async (payload, listUrl, requestedSpecialty) => {
+        const mismatched = requestedSpecialty
+            ? payload.doctors.filter((doctor) => !doctorMatchesSpecialty(doctor, requestedSpecialty)).length
+            : 0;
+        if (mismatched > 0) {
+            log.warning(
+                `Rejected listing payload for ${listUrl}; `
+                + `requested specialty=${requestedSpecialty}, mismatched records=${mismatched}/${payload.doctors.length}`,
+            );
+            return 'mismatch';
+        }
+
+        sawValidListingResponse = true;
+        if (payload.doctors.length === 0) return 'empty';
+
+        const pageNumber = payload.currentPage ?? 1;
+        const totalPages = payload.totalPages ?? pageNumber;
+        for (let i = 0; i < payload.doctors.length; i += 1) {
+            if (pushedCount >= resultsWanted) return 'done';
+            const doctor = payload.doctors[i];
+            const fallbackKey = `${listUrl}#${i}`;
+            const dedupeKey = strOrNull(doctor?.id) || strOrNull(doctor?.slug) || strOrNull(doctor?.url) || fallbackKey;
+            if (pushedKeys.has(dedupeKey)) {
+                duplicateCount += 1;
+                continue;
+            }
+
+            const rawRecord = buildDoctorRecord({
+                doctor,
+                listPageUrl: listUrl,
+                page: pageNumber,
+                pageRank: i + 1,
+                totalPages,
+                totalResults: payload.totalResults,
+                specialtyMap,
+            });
+
+            const cleanedRecord = pruneValue(rawRecord);
+            if (!cleanedRecord || typeof cleanedRecord !== 'object') continue;
+
+            await Actor.pushData(cleanedRecord);
+            pushedKeys.add(dedupeKey);
+            pushedCount += 1;
+        }
+
+        return 'pushed';
     };
 
     for (const startUrl of startUrls) {
         if (pushedCount >= resultsWanted) break;
         const currentUrl = new URL(startUrl);
-        let nextPage = toInt(currentUrl.searchParams.get('page')) ?? 1;
+        const requestedSpecialty = currentUrl.searchParams.get('specialty');
+        const firstPage = toInt(currentUrl.searchParams.get('page')) ?? 1;
+        const urlForPage = (pageNumber) => {
+            const url = new URL(currentUrl.href);
+            url.searchParams.set('page', String(pageNumber));
+            return url.href;
+        };
 
-        while (pushedCount < resultsWanted) {
-            if (nextPage > maxPages) break;
-            currentUrl.searchParams.set('page', String(nextPage));
-            const listUrl = currentUrl.href;
-            if (visitedListUrls.has(listUrl)) break;
-            visitedListUrls.add(listUrl);
-
-            let pagePayload = null;
-            let lastError = null;
-            for (let attempt = 0; attempt <= MAX_SESSION_RETRIES; attempt += 1) {
-                try {
-                    if (!session) session = await openSession({ proxyConfiguration });
-                    pagePayload = await fetchListingPage(session.page, listUrl);
-                } catch (error) {
-                    lastError = error;
-                }
-
-                if (pagePayload) break;
-                if (attempt >= MAX_SESSION_RETRIES) break;
-
-                log.warning(
-                    `No usable physician payload for ${listUrl} (attempt ${attempt + 1}/${MAX_SESSION_RETRIES + 1}); rotating proxy session.${lastError ? ` Last error: ${lastError.message}` : ''}`,
-                );
-                await rotateSession();
+        // The first page establishes the browser clearance; remaining pages use fast HTTP.
+        let firstPayload = null;
+        let lastError = null;
+        for (let attempt = 0; attempt <= MAX_SESSION_RETRIES; attempt += 1) {
+            await ensureSession();
+            try {
+                firstPayload = await httpGetPayload(urlForPage(firstPage));
+                if (!firstPayload) firstPayload = await browserGetPayload(urlForPage(firstPage));
+            } catch (error) {
+                lastError = error;
             }
+            if (firstPayload) break;
+            if (attempt >= MAX_SESSION_RETRIES) break;
+            log.warning(
+                `No usable payload for ${urlForPage(firstPage)} (attempt ${attempt + 1}/${MAX_SESSION_RETRIES + 1}); rotating proxy session.${lastError ? ` Last error: ${lastError.message}` : ''}`,
+            );
+            await rotateSession();
+        }
 
-            if (!pagePayload) {
-                listingFailure = lastError ?? new Error(`No usable physician listing payload for ${listUrl}`);
+        if (!firstPayload) {
+            listingFailure = lastError ?? new Error(`No usable physician listing payload for ${urlForPage(firstPage)}`);
+            log.error(`RateMDs did not return a usable physician listing for ${urlForPage(firstPage)}.`);
+            break;
+        }
+
+        const firstResult = await processPayload(firstPayload, urlForPage(firstPage), requestedSpecialty);
+        log.info(`Processed page ${firstPage} (${firstPayload.doctors.length} doctors). Pushed ${pushedCount}/${resultsWanted}.`);
+        if (firstResult === 'mismatch') {
+            listingFailure = new Error(`Listing specialty mismatch for ${urlForPage(firstPage)}`);
+            break;
+        }
+        if (firstResult === 'empty' || firstResult === 'done') break;
+
+        const totalPages = firstPayload.totalPages ?? firstPage;
+        const doctorsPerPage = Math.max(1, firstPayload.doctors.length || 10);
+        const lastPage = Math.min(maxPages, totalPages, firstPage + Math.ceil(resultsWanted / doctorsPerPage));
+        const remainingPages = [];
+        for (let pageNumber = firstPage + 1; pageNumber <= lastPage; pageNumber += 1) remainingPages.push(pageNumber);
+        if (!remainingPages.length) continue;
+
+        const urls = remainingPages.map((pageNumber) => urlForPage(pageNumber));
+        log.info(`Fetching ${urls.length} listing pages via HTTP (concurrency ${HTTP_CONCURRENCY}).`);
+        const fetched = await mapWithConcurrency(urls, HTTP_CONCURRENCY, (url) => httpGetPayload(url));
+
+        for (let i = 0; i < remainingPages.length; i += 1) {
+            if (pushedCount >= resultsWanted) break;
+            const pageNumber = remainingPages[i];
+            const listUrl = urls[i];
+            let payload = fetched[i];
+            if (!payload) {
+                log.warning(`HTTP fetch failed for ${listUrl}; falling back to the browser.`);
+                payload = await browserGetPayload(listUrl);
+            }
+            if (!payload) {
+                listingFailure = new Error(`No usable physician listing payload for ${listUrl}`);
                 log.error(`RateMDs did not return a usable physician listing for ${listUrl}.`);
                 break;
             }
 
-            const requestedSpecialty = currentUrl.searchParams.get('specialty');
-            const mismatchedSpecialties = requestedSpecialty
-                ? pagePayload.doctors.filter((doctor) => !doctorMatchesSpecialty(doctor, requestedSpecialty)).length
-                : 0;
-            if (mismatchedSpecialties > 0) {
+            const result = await processPayload(payload, listUrl, requestedSpecialty);
+            log.info(`Processed page ${pageNumber} (${payload.doctors.length} doctors). Pushed ${pushedCount}/${resultsWanted}.`);
+            if (result === 'mismatch') {
                 listingFailure = new Error(`Listing specialty mismatch for ${listUrl}`);
-                log.warning(
-                    `Rejected listing payload for ${listUrl}; `
-                    + `requested specialty=${requestedSpecialty}, mismatched records=${mismatchedSpecialties}/${pagePayload.doctors.length}`,
-                );
                 break;
             }
-
-            sawValidListingResponse = true;
-            if (pagePayload.doctors.length === 0) {
-                log.info(`No doctors found on ${listUrl}`);
-                break;
-            }
-
-            const {
-                currentPage,
-                totalPages: payloadTotalPages,
-                totalResults,
-            } = pagePayload;
-            const pageNumber = currentPage ?? nextPage;
-            const totalPages = payloadTotalPages ?? pageNumber;
-
-            for (let i = 0; i < pagePayload.doctors.length; i += 1) {
-                if (pushedCount >= resultsWanted) break;
-                const doctor = pagePayload.doctors[i];
-                const fallbackKey = `${listUrl}#${i}`;
-                const dedupeKey = strOrNull(doctor?.id) || strOrNull(doctor?.slug) || strOrNull(doctor?.url) || fallbackKey;
-                if (pushedKeys.has(dedupeKey)) {
-                    duplicateCount += 1;
-                    continue;
-                }
-
-                const rawRecord = buildDoctorRecord({
-                    doctor,
-                    listPageUrl: listUrl,
-                    page: pageNumber,
-                    pageRank: i + 1,
-                    totalPages,
-                    totalResults,
-                    specialtyMap,
-                });
-
-                const cleanedRecord = pruneValue(rawRecord);
-                if (!cleanedRecord || typeof cleanedRecord !== 'object') continue;
-
-                await Actor.pushData(cleanedRecord);
-                pushedKeys.add(dedupeKey);
-                pushedCount += 1;
-            }
-
-            if (pushedCount >= resultsWanted) break;
-            if (pageNumber >= totalPages) break;
-            nextPage = pageNumber + 1;
+            if (result === 'empty' || result === 'done') break;
         }
     }
 

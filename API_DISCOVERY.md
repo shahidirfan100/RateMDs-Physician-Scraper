@@ -99,6 +99,11 @@ so `location` input is now mapped to `city` when building the listing URL. Expli
 - The browser must be used because the Client Challenge (`/_fs-ch-...`) is JavaScript-only.
   It is served as HTTP `200`, so status alone is not a success signal: the actor requires
   the `doctor_list_props` payload and a `doctorPage.results` array before parsing.
+- The browser is used once per proxy session to clear both challenges. After that,
+  remaining listing pages are fetched over HTTP through the same browser context
+  (`context.request`), which reuses the clearance cookies and the same residential IP.
+  These page requests run with bounded concurrency, so a multi-page run completes in
+  seconds instead of re-rendering every page.
 - Residential proxy sessions must be sticky. Apify residential rotates egress IPs per
   request when no session is pinned; the challenge/clearance is bound to the session IP,
   so a pinned `session-<id>` is used for the challenge and its replay.
