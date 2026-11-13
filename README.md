@@ -1,274 +1,288 @@
-# RateMDs Physician Scraper
+## What does RateMDs Physician Scraper do?
 
-Extract physician listings from RateMDs quickly and at scale. Collect structured doctor data including ratings, review counts, contact details, clinic locations, and opening hours for research, analysis, and directory building. Built for reliable, automated data collection workflows.
+RateMDs Physician Scraper collects physician listings from RateMDs.com by specialty and city, or from a listing URL you supply. Each record includes the doctor name, specialty, rating, review count, profile link, contact details, clinic locations, and opening hours. Use it to build or refresh a healthcare directory without copying pages by hand.
 
-## Features
+## Why use RateMDs Physician Scraper?
 
-- **Comprehensive physician data** — Collect names, specialties, ratings, review counts, and profile links.
-- **Clinic location coverage** — Capture deduplicated clinic/location details for each physician.
-- **Working hours extraction** — Gather structured clinic schedule data by day and time.
-- **Pagination support** — Automatically continues across listing pages to reach your target volume.
-- **Clean deduplicated records** — Skips duplicate physicians and removes null/empty fields from output.
-- **Clean structured output** — Get consistent dataset items ready for analysis and export.
-- **Production-ready operation** — Designed for stable large-scale runs with practical defaults.
+- **Structured physician records** - Get names, specialties, ratings, review counts, and profile links in one dataset instead of reading pages.
+- **Specialty and city scoping** - Search a specialty only, or narrow it to one city.
+- **Clinic detail** - Collect every clinic location for a physician, with address, phone, website, coordinates, and weekly hours.
+- **Pagination built in** - The Actor follows listing pages until it reaches your result target or page cap.
+- **Clean output** - Duplicate physicians are skipped and empty fields are removed, so the dataset is ready for a spreadsheet or a database.
 
-## Use Cases
+## What data can you extract from RateMDs?
 
-### Healthcare Directory Building
-Create or enrich physician directories with profile data, specialty information, and clinic contact details. Use structured outputs to keep listings current and searchable.
+| Field group | What you get |
+|-------------|--------------|
+| Identity | `name`, `full_name_specialty`, `doctor_id`, `doctor_slug`, `profile_url` |
+| Specialty | `specialty`, `specialty_slug`, `specialty_id`, `specialty_api_name`, `vanity_specialty` |
+| Ratings | `rating`, `review_count`, `sample_rating_comment`, `sample_rating_pk` |
+| Availability | `verified`, `accepting_patients`, `accepting_virtual_appointments`, `appointments_enabled`, `appointments_available`, `appointments_type`, `appointments_custom_url` |
+| Booking partners | Zocdoc and Doctor.com flags plus `zocdoc_doctor_profile_url` and `doctor_com_id` |
+| Listing flags | `is_promoted_doctor`, `enhanced_ad_enabled`, `ratings_disabled`, `display_address_on_listings`, `display_call_now_button`, `accepting_patients_badge`, `virtual_visits_badge`, `online_scheduling_badge` |
+| Location | `location`, `city`, `province`, `country`, `address`, `postal_code` |
+| Contact | `phone`, `website` |
+| Clinic | `location_name`, `location_category`, `clinic_locations`, `clinic_locations_count` |
+| Hours | `clinic_hours`, `clinic_hours_count` |
+| Coordinates | `location_latitude`, `location_longitude`, `location_map` |
+| Run context | `page`, `page_rank`, `total_pages`, `total_results`, `list_page_url`, `scraped_at` |
 
-### Market Intelligence
-Track physician presence across specialties and regions. Compare listing depth, clinic footprint, and visibility trends over time.
+## How to use RateMDs Physician Scraper
 
-### Patient Access Analysis
-Analyze clinic locations and operating hours to evaluate healthcare accessibility. Support regional planning and service availability studies.
-
-### Research and Reporting
-Build datasets for quantitative healthcare research and reporting. Export clean records for dashboards, BI tools, and statistical workflows.
-
-### Lead Qualification
-Identify providers by specialty and location for outreach pipelines. Use profile and clinic data to segment and prioritize targets.
-
----
+1. Open the Actor on Apify Store.
+2. Enter a specialty such as `acupuncturist` or `dentist`, and optionally a city such as `Toronto`.
+3. Optionally paste a RateMDs listing URL in **Start URL** instead. When a Start URL is set, the specialty and location fields are ignored.
+4. Set how many physicians you want and the page cap.
+5. Run the Actor and download the dataset, or connect it to your workflow.
 
 ## Input Parameters
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `startUrl` | String | No | — | Specific RateMDs listing URL to start from. |
-| `specialty` | String | No | — | Specialty keyword used to build listing URL when `startUrl` is not provided. |
-| `location` | String | No | — | City used to filter the listing when `startUrl` is not provided. |
-| `results_wanted` | Integer | No | `20` | Target number of physician profiles to collect. Minimum is `20`. |
-| `max_pages` | Integer | No | `10` | Maximum listing pages to process per run. |
-| `proxyConfiguration` | Object | No | Apify Residential (US) | Proxy settings. Apify Residential proxy in the US is used by default because the site only serves its listing pages to supported regions. |
-
----
+| `startUrl` | String | No | - | RateMDs listing URL. Takes precedence over `specialty` and `location`. |
+| `specialty` | String | No | `acupuncturist` | Specialty slug to search, for example `acupuncturist`, `dentist`, or `family-gp`. |
+| `location` | String | No | - | City to filter the listing by, for example `Toronto`. |
+| `results_wanted` | Integer | No | `20` | Stop after this many physicians. Minimum `20`. |
+| `max_pages` | Integer | No | `10` | Hard cap on listing pages per run. |
+| `proxyConfiguration` | Object | No | No proxy | Off by default. If a run returns no listings from your region, enable Apify Proxy or supply your own US or Canada residential proxy URLs. |
 
 ## Output Data
 
-Each dataset item includes:
-
 | Field | Type | Description |
 |-------|------|-------------|
-| `name` | String | Physician full name. |
-| `specialty` | String | Physician specialty name. |
-| `specialty_slug` | String | Specialty slug value. |
-| `doctor_id` | Integer | Unique physician identifier. |
-| `doctor_slug` | String | Physician slug value. |
-| `full_name_specialty` | String | Combined display name with specialty label. |
-| `vanity_specialty` | String | Vanity specialty text when present. |
-| `specialty_id` | Integer | Specialty identifier from specialty metadata. |
-| `specialty_api_name` | String | Specialty display name from specialty metadata. |
-| `rating` | Number | Average physician rating. |
-| `review_count` | Integer | Total number of reviews. |
-| `sample_rating_comment` | String | Sample review snippet shown in listings. |
-| `sample_rating_pk` | Integer | Internal ID for sample review snippet. |
-| `profile_url` | String | Physician profile URL. |
-| `verified` | Boolean | Whether the profile is verified. |
-| `enhanced_ad_enabled` | Boolean | Enhanced profile/ad status flag. |
-| `accepting_patients` | Boolean | Accepting new patients flag. |
-| `accepting_virtual_appointments` | Boolean | Virtual appointments flag. |
-| `accepting_virtual_appointments_zocdoc` | Boolean | Virtual appointment support via Zocdoc. |
-| `appointments_enabled` | Boolean | Appointments enabled flag. |
-| `appointments_available` | Boolean | Appointments available flag. |
-| `appointments_type` | String | Booking mode/type indicator. |
-| `appointments_custom_url` | String | Custom booking URL when available. |
-| `appointments_enabled_zocdoc` | Boolean | Booking enabled via Zocdoc. |
-| `appointments_enabled_doctor_com` | Boolean | Booking enabled via Doctor.com. |
-| `zocdoc_doctor_profile_url` | String | Zocdoc profile URL when available. |
-| `doctor_com_id` | String | Doctor.com provider identifier. |
-| `is_doctor_com_provider_enhanced` | Boolean | Doctor.com enhanced provider flag. |
-| `ratings_disabled` | Boolean | Ratings disabled flag. |
-| `is_promoted_doctor` | Boolean | Promoted profile flag. |
-| `display_address_on_listings` | Boolean | Address visibility flag on listing cards. |
-| `display_call_now_button` | Boolean | Call-now button visibility flag. |
-| `accepting_patients_badge` | Boolean | Accepting-patients badge flag. |
-| `virtual_visits_badge` | Boolean | Virtual visits badge flag. |
-| `online_scheduling_badge` | Boolean | Online scheduling badge flag. |
-| `location` | String | Primary city and province/state string. |
-| `city` | String | City value. |
-| `province` | String | Province/state value. |
-| `country` | String | Country value. |
-| `address` | String | Primary clinic address. |
-| `postal_code` | String | Postal/ZIP code. |
-| `phone` | String | Primary phone number. |
-| `website` | String | Clinic website URL. |
-| `location_name` | String | Primary clinic name. |
-| `location_category` | String | Clinic category/type. |
-| `location_latitude` | Number | Latitude coordinate. |
-| `location_longitude` | Number | Longitude coordinate. |
-| `location_map` | String | Map URL. |
-| `clinic_locations_count` | Integer | Number of unique clinic locations. |
-| `clinic_locations` | Array | Deduplicated clinic location objects. |
-| `clinic_hours_count` | Integer | Number of unique clinic hour entries. |
-| `clinic_hours` | Array | Deduplicated clinic working hours records. |
-| `ga_provider_data` | Object | Listing analytics metadata for the provider card. |
-| `page` | Integer | Listing page number. |
-| `page_rank` | Integer | Rank of profile on that page. |
-| `total_pages` | Integer | Total available listing pages for the query. |
-| `total_results` | Integer | Total available listing results for the query. |
-| `list_page_url` | String | Source listing URL. |
-| `scraped_at` | String | ISO timestamp of data extraction. |
-
----
+| `name` | String | Physician name as listed |
+| `full_name_specialty` | String | Name including credentials, as listed |
+| `specialty` | String | Specialty display name |
+| `specialty_slug` | String | Specialty slug used by RateMDs |
+| `specialty_id` | Integer | RateMDs specialty ID |
+| `specialty_api_name` | String | Canonical specialty name |
+| `vanity_specialty` | String | Custom specialty label when the profile has one |
+| `doctor_id` | Integer | RateMDs doctor ID |
+| `doctor_slug` | String | RateMDs doctor slug |
+| `rating` | Number | Average rating |
+| `review_count` | Integer | Number of reviews |
+| `sample_rating_comment` | String | One sample review comment |
+| `sample_rating_pk` | Integer | ID of the sample review |
+| `profile_url` | String | Doctor profile URL |
+| `verified` | Boolean | Verified profile badge |
+| `accepting_patients` | Boolean | Accepting new patients |
+| `accepting_virtual_appointments` | Boolean | Offers virtual visits |
+| `appointments_enabled` | Boolean | Online booking enabled |
+| `appointments_available` | Boolean | Appointment slots shown |
+| `appointments_type` | String | Booking mode reported by RateMDs |
+| `appointments_custom_url` | String | Custom booking URL |
+| `accepting_virtual_appointments_zocdoc` | Boolean | Virtual visits through Zocdoc |
+| `appointments_enabled_zocdoc` | Boolean | Booking enabled through Zocdoc |
+| `appointments_enabled_doctor_com` | Boolean | Booking enabled through Doctor.com |
+| `zocdoc_doctor_profile_url` | String | Zocdoc profile URL |
+| `doctor_com_id` | String | Doctor.com provider ID |
+| `is_doctor_com_provider_enhanced` | Boolean | Enhanced Doctor.com provider flag |
+| `is_promoted_doctor` | Boolean | Promoted listing flag |
+| `enhanced_ad_enabled` | Boolean | Enhanced ad flag |
+| `ratings_disabled` | Boolean | Ratings hidden on the listing |
+| `display_address_on_listings` | Boolean | Address shown on listings |
+| `display_call_now_button` | Boolean | Call button shown on listings |
+| `accepting_patients_badge` | Boolean | Accepting patients badge |
+| `virtual_visits_badge` | Boolean | Virtual visits badge |
+| `online_scheduling_badge` | Boolean | Online scheduling badge |
+| `location` | String | City and province or state |
+| `city` | String | City |
+| `province` | String | Province or state |
+| `country` | String | Country |
+| `address` | String | Primary clinic address |
+| `postal_code` | String | Postal or ZIP code |
+| `phone` | String | Primary clinic phone |
+| `website` | String | Primary clinic website |
+| `location_name` | String | Primary clinic name |
+| `location_category` | String | Clinic category |
+| `location_latitude` | Number | Primary clinic latitude |
+| `location_longitude` | Number | Primary clinic longitude |
+| `location_map` | String | Map image URL |
+| `clinic_locations` | Array | Every clinic location, with address, phone, website, and coordinates |
+| `clinic_locations_count` | Integer | Number of clinic locations |
+| `clinic_hours` | Array | Weekly hours per clinic, with day, opening and closing time, and timezone |
+| `clinic_hours_count` | Integer | Number of hour entries |
+| `page` | Integer | Listing page number |
+| `page_rank` | Integer | Position on the listing page |
+| `total_pages` | Integer | Pages available for the search |
+| `total_results` | Integer | Physicians available for the search |
+| `list_page_url` | String | Listing page that produced the record |
+| `ga_provider_data` | Object | Additional provider metadata supplied by the listing page |
+| `scraped_at` | String | ISO timestamp of collection |
 
 ## Usage Examples
 
-### Basic Specialty Search
+### Collect Acupuncturists Nationwide
 
-Use specialty and location to collect physician listings.
+Uses the default specialty and collects the first 20 physicians:
 
 ```json
 {
   "specialty": "acupuncturist",
-  "location": "Toronto",
   "results_wanted": 20
 }
 ```
 
-### Direct Listing URL
+### Collect Physicians in One City
 
-Start from a specific listing URL and control crawl depth.
+Adds a city filter to a specialty search:
 
 ```json
 {
-  "startUrl": "https://www.ratemds.com/best-doctors/?specialty=cardiologist&location=Vancouver",
-  "results_wanted": 40,
+  "specialty": "dentist",
+  "location": "Toronto",
+  "results_wanted": 100,
+  "max_pages": 10
+}
+```
+
+### Start From a Listing URL
+
+Processes that exact listing, including its filters, and ignores `specialty` and `location`:
+
+```json
+{
+  "startUrl": "https://www.ratemds.com/best-doctors/?specialty=cardiologist&city=Ottawa",
+  "results_wanted": 50,
   "max_pages": 5
 }
 ```
 
-### Large Collection Run
-
-Run higher-volume collection for deeper analysis.
-
-```json
-{
-  "specialty": "dermatologist",
-  "location": "Calgary",
-  "results_wanted": 120,
-  "max_pages": 15
-}
-```
-
----
-
 ## Sample Output
 
+One record from a run with `{"specialty": "acupuncturist"}`. Arrays are shortened to one entry here.
+
 ```json
 {
-  "name": "Zach Olesinski",
+  "name": "Dr. Zahra Mazanderani (Dr.TCM)",
+  "full_name_specialty": "Dr. Zahra Mazanderani (Dr.TCM)",
   "specialty": "Acupuncturist",
   "specialty_slug": "acupuncturist",
-  "doctor_id": 2139876,
-  "doctor_slug": "dr-zach-olesinski-toronto-on-ca",
-  "rating": 4.98,
-  "review_count": 265,
-  "profile_url": "https://www.ratemds.com/doctor-ratings/dr-zach-olesinski-toronto-on-ca/",
+  "specialty_id": 45,
+  "specialty_api_name": "Acupuncturist",
+  "doctor_id": 2165038,
+  "doctor_slug": "zahra-mazanderani-vancouver-bc-ca",
+  "rating": 4.993589743589744,
+  "review_count": 390,
+  "profile_url": "https://www.ratemds.com/doctor-ratings/zahra-mazanderani-vancouver-bc-ca/",
   "verified": true,
   "accepting_patients": true,
-  "location": "Toronto, Ontario",
-  "address": "637 College Street West, Toronto ON M6G1B7",
-  "phone": "(416) 402-9217",
-  "website": "https://mahayahealth.com/",
-  "clinic_locations_count": 2,
-  "clinic_hours_count": 5,
+  "appointments_enabled": false,
+  "is_promoted_doctor": false,
+  "location": "Vancouver, British Columbia",
+  "city": "Vancouver",
+  "province": "British Columbia",
+  "country": "Canada",
+  "address": "1055 West Georgia, Suite 112, Vancouver BC v6e3p1",
+  "postal_code": "v6e3p1",
+  "phone": "(604) 428-8313",
+  "website": "https://www.loyalmedicalclinic.com/",
+  "location_name": "Loyal Medical Clinic",
+  "location_latitude": 49.285419,
+  "location_longitude": -123.121943,
   "page": 1,
-  "page_rank": 2,
-  "total_pages": 2518,
-  "total_results": 25177,
-  "list_page_url": "https://www.ratemds.com/best-doctors/?specialty=acupuncturist",
-  "scraped_at": "2026-02-09T09:29:55.510Z"
+  "page_rank": 1,
+  "total_pages": 1000,
+  "total_results": 25202,
+  "clinic_locations_count": 2,
+  "clinic_locations": [
+    {
+      "location_id": 2177142,
+      "location_slug": "ca-bc-vancouver-loyal-medical-clinic",
+      "location_name": "Loyal Medical Clinic",
+      "address": "1055 West Georgia, Suite 112, Vancouver BC v6e3p1",
+      "city": "Vancouver",
+      "province": "British Columbia",
+      "country": "Canada",
+      "phone": "(604) 428-8313",
+      "website": "https://www.loyalmedicalclinic.com/",
+      "latitude": 49.285419,
+      "longitude": -123.121943,
+      "location_url": "https://www.ratemds.com/clinic/ca-bc-vancouver-loyal-medical-clinic/"
+    }
+  ],
+  "clinic_hours_count": 5,
+  "clinic_hours": [
+    {
+      "location_id": 2177142,
+      "day_number": 1,
+      "day_of_week": "Monday",
+      "formatted_hours": "10:00 AM - 05:00 PM",
+      "timezone": "America/Vancouver",
+      "timezone_abbreviation": "PST"
+    }
+  ],
+  "scraped_at": "2026-11-13T05:52:05.165Z"
 }
 ```
-
----
 
 ## Tips for Best Results
 
-### Start with Focused Queries
-- Use specific specialty and location combinations.
-- Validate your first run with smaller `max_pages`.
-- Expand scope after confirming output quality.
-
-### Optimize Collection Volume
-- Keep `results_wanted` aligned with business needs.
-- Increase `max_pages` for deeper market coverage.
-- Schedule recurring runs for fresh datasets.
-
-### Improve Reliability
-- Use proxy settings for stable large runs.
-- Avoid overly broad queries in a single run.
-- Split large regions into multiple targeted runs.
-
-### Proxy Configuration
-
-RateMDs returns its physician listings only to supported regions, so the actor uses
-Apify Residential proxy in the US by default:
-
-```json
-{
-  "proxyConfiguration": {
-    "useApifyProxy": true,
-    "apifyProxyGroups": ["RESIDENTIAL"],
-    "apifyProxyCountry": "US"
-  }
-}
-```
-
-Provide your own US or Canada residential proxy URLs through `proxyConfiguration.proxyUrls`
-only if you do not want to use Apify Proxy.
-
----
+- Use the specialty slug the site uses, such as `acupuncturist`, `dentist`, or `family-gp`.
+- Add `location` to keep a run focused on one city. RateMDs may still include nearby cities in its own city scope.
+- Start with `results_wanted` at 20 and raise it after checking the dataset preview.
+- `max_pages` is a hard cap. If a search has many pages, raise it to reach a larger result target.
+- Some fields are empty for some physicians. Website, coordinates, and clinic hours depend on what the clinic publishes.
 
 ## Integrations
 
-Connect your dataset with:
-
-- **Google Sheets** — Analyze and share physician data quickly.
-- **Airtable** — Build searchable physician and clinic databases.
-- **Make** — Automate downstream data workflows.
-- **Zapier** — Trigger notifications and follow-up actions.
-- **Webhooks** — Send results directly to internal systems.
-- **BI tools** — Power dashboards and reporting pipelines.
+- **Google Sheets** - Load physician records into a shared sheet.
+- **Airtable** - Build a searchable provider database.
+- **Webhooks** - Trigger a downstream process after each run.
+- **Make or Zapier** - Connect the dataset to no-code workflows.
+- **API** - Read datasets programmatically from your own systems.
 
 ### Export Formats
 
-- **JSON** — For APIs and developer workflows.
-- **CSV** — For spreadsheet-based analysis.
-- **Excel** — For business reporting and sharing.
-- **XML** — For legacy or enterprise integrations.
-
----
+Datasets can be downloaded as JSON, CSV, Excel, XML, or HTML.
 
 ## Frequently Asked Questions
 
-### How many profiles can I collect per run?
-You can collect large volumes depending on available listings and your input limits. Use `results_wanted` and `max_pages` to control run size.
+### How many physicians can I collect per run?
 
-### Does the actor handle pagination automatically?
-Yes. It continues through listing pages until your target count is reached or page limit is hit.
+The run stops at `results_wanted` or when `max_pages` is reached, whichever comes first. RateMDs reports thousands of results for broad specialties, so the page cap is usually the limiting factor.
 
-### Why are some fields missing for certain profiles?
-Some physicians do not publish complete public information. Empty fields are omitted instead of being returned as `null`.
+### Does the Actor handle pagination automatically?
 
-### Can I collect data for multiple specialties or cities?
-Yes. Run separate tasks for each specialty-location pair or provide dedicated start URLs per run.
+Yes. It follows listing pages until it reaches your result target or page cap.
 
-### Is review text included?
-No. The output keeps `review_count` and rating metrics while avoiding verbose review text details.
+### Can I collect several specialties or cities in one run?
 
-### What is included for clinic schedules?
-You get structured, deduplicated clinic hours with day/time/timezone information.
+No. One run handles one search. Start separate runs or tasks for each specialty and city pair.
 
-### Does the actor visit every profile page?
-No. It focuses on listing data collection for speed and efficiency.
+### Can I use a RateMDs URL instead of a specialty?
 
----
+Yes. Put the listing URL in `startUrl`. The Actor uses that URL as supplied and ignores `specialty` and `location`.
+
+### Why are some fields missing for certain physicians?
+
+Some physicians do not publish a website, coordinates, or clinic hours. Empty fields are removed from the record instead of being written as `null`.
+
+### Is full review text included?
+
+No. Each record includes `review_count` and one `sample_rating_comment`. Full review histories are not collected.
+
+### Does the Actor visit every doctor profile page?
+
+No. Records come from listing pages, which is why runs finish quickly. Some profile-only details are not part of the dataset.
+
+### Do I need a proxy?
+
+No. RateMDs returned listings without a proxy in testing. If a run returns no listings from your region, enable Apify Proxy or add US or Canada residential proxy URLs in `proxyConfiguration`.
+
+### Can I run this Actor on a schedule?
+
+Yes. Schedule it in Apify Console to refresh a directory daily or weekly.
+
+## Related Actors
+
+- [RateMDs Physician Review Scraper](https://apify.com/shahidirfan/ratemds-physician-review-scraper)
+- [HealthGrades Scraper](https://apify.com/shahidirfan/healthgrades-scraper)
+- [Oladoc Doctors Scraper](https://apify.com/shahidirfan/oladoc-scraper)
 
 ## Support
 
-For issues, improvements, or feature requests, use the Actor issue tracker or Apify Console support channels.
+For issues or feature requests, use the Actor issue tracker or Apify Console support channels.
 
 ### Resources
 
@@ -276,8 +290,6 @@ For issues, improvements, or feature requests, use the Actor issue tracker or Ap
 - [Apify API Reference](https://docs.apify.com/api/v2)
 - [Apify Schedules](https://docs.apify.com/platform/schedules)
 
----
-
 ## Legal Notice
 
-This actor is designed for legitimate data collection and analysis use cases. You are responsible for complying with RateMDs terms, local laws, and applicable data-use regulations.
+This Actor collects publicly available physician listing data from RateMDs. You are responsible for complying with RateMDs terms, local privacy laws, and any rules that apply to healthcare provider data in your jurisdiction.

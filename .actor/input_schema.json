@@ -1,58 +1,52 @@
 {
   "title": "RateMDs Physician Scraper",
-  "description": "Scrape physician data from RateMDs.com. Provide a specialty or start URL to find doctors.",
+  "description": "Collect physician listings from RateMDs by specialty and city, or from a RateMDs listing URL you supply.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
     "startUrl": {
       "title": "Start URL",
       "type": "string",
-      "description": "Start scraping from a specific RateMDs search URL.",
+      "description": "A RateMDs listing URL. When provided, it is used as-is and the specialty and location fields are ignored.",
       "editor": "textfield"
     },
     "specialty": {
       "title": "Specialty",
       "type": "string",
-      "description": "Medical specialty to search for (e.g., 'acupuncturist', 'cardiologist').",
+      "description": "Specialty slug to search for, for example acupuncturist or cardiologist. Ignored when a Start URL is provided.",
       "editor": "textfield",
-      "prefill": "acupuncturist"
+      "prefill": "acupuncturist",
+      "default": "acupuncturist"
     },
     "location": {
       "title": "Location",
       "type": "string",
-      "description": "City or region to search in.",
-      "editor": "textfield",
-      "prefill": "Toronto"
+      "description": "City to filter the listing by, for example Toronto. Ignored when a Start URL is provided.",
+      "editor": "textfield"
     },
     "results_wanted": {
       "title": "Maximum number of physicians",
       "type": "integer",
-      "description": "The target number of physicians to collect (minimum 20).",
+      "description": "Stop after this many physicians.",
       "minimum": 20,
       "default": 20,
-      "prefill": 20,
       "editor": "number"
     },
     "max_pages": {
       "title": "Maximum number of pages",
       "type": "integer",
-      "description": "A safety cap on the number of search result pages to visit.",
+      "description": "Hard cap on listing pages per run.",
       "minimum": 1,
-      "editor": "number",
       "default": 10,
-      "prefill": 5
+      "editor": "number"
     },
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "description": "RateMDs serves its physician listings only to supported regions, so US residential proxy is used by default. Keep Apify Proxy enabled unless you provide your own US/Canada residential proxy URLs.",
+      "description": "No proxy is used by default. If runs return no listings from your region, enable Apify Proxy or add US or Canada residential proxy URLs.",
       "editor": "proxy",
       "default": {
-        "useApifyProxy": true,
-        "apifyProxyGroups": [
-          "RESIDENTIAL"
-        ],
-        "apifyProxyCountry": "US"
+        "useApifyProxy": false
       }
     }
   },
