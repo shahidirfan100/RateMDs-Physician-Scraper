@@ -162,8 +162,8 @@ One record from a run with `{"specialty": "acupuncturist"}`. Arrays are shortene
   "specialty_api_name": "Acupuncturist",
   "doctor_id": 2165038,
   "doctor_slug": "zahra-mazanderani-vancouver-bc-ca",
-  "rating": 4.993589743589744,
-  "review_count": 390,
+  "rating": 4.9936224489795915,
+  "review_count": 392,
   "profile_url": "https://www.ratemds.com/doctor-ratings/zahra-mazanderani-vancouver-bc-ca/",
   "verified": true,
   "accepting_patients": true,
@@ -183,7 +183,7 @@ One record from a run with `{"specialty": "acupuncturist"}`. Arrays are shortene
   "page": 1,
   "page_rank": 1,
   "total_pages": 1000,
-  "total_results": 25202,
+  "total_results": 25204,
   "clinic_locations_count": 2,
   "clinic_locations": [
     {
@@ -212,7 +212,7 @@ One record from a run with `{"specialty": "acupuncturist"}`. Arrays are shortene
       "timezone_abbreviation": "PST"
     }
   ],
-  "scraped_at": "2026-11-13T05:52:05.165Z"
+  "scraped_at": "2026-12-08T09:09:04.591Z"
 }
 ```
 

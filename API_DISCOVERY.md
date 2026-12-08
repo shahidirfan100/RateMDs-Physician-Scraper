@@ -1,79 +1,47 @@
 # RateMDs API Discovery Report
 
-_Last verified: 2026-11-13_
+_Last verified: 2026-12-08_
 
 ## Target
 
 Physician listing pages on `https://www.ratemds.com/best-doctors/`, filtered by specialty
 and city.
 
-## Current conclusion
-
-RateMDs renders physician listings server-side into an embedded JSON payload:
-
-```text
-window.DATA.doctor_list_props.doctorPage.results
-```
-
-That payload is the actor's only source for the required physician fields. Reaching it
-requires passing two independent protections:
-
-1. A SHA-256 proof-of-work challenge served by Varnish (`window.POW_CHALLENGE_DATA`),
-   solved by the page's own JavaScript and replayed through the `pow_bypass` cookie.
-2. A JavaScript "Client Challenge" page (`/_fs-ch-...`, title `Client Challenge`) that
-   is returned as HTTP `200` for uncached, dynamic listing URLs. Plain HTTP clients
-   (impit, got-scraping) cannot execute it and are blocked.
-
-Access also depends on the client egress region. From a non-supported region the dynamic
-listing/home URLs return `406` after the proof-of-work solve, while cached pages (for
-example the generic `/best-doctors/` page and doctor profile pages) still return `200`.
-
-Decision: fetch each listing page with a real Patchright (Chrome) browser. The browser
-executes both challenges and the rendered page retains the
-`window.DATA.doctor_list_props` script.
-
-No proxy is needed by default. The Apify container's own egress passes the challenge and
-receives the payload, so the default proxy configuration is off. A residential proxy stays
-available as an opt-in for callers whose runs come back without listings.
-
 ## Selected API (primary)
 
-### Physician listing page
+Physician listing page, fetched with a plain HTTP/1.1 client.
 
 - Endpoint: `https://www.ratemds.com/best-doctors/?specialty=<slug>&city=<city>&page=<n>`
 - Method: `GET`
-- Auth: none; requires clearing the PoW challenge and the JS Client Challenge
-- Client: Patchright Chrome 1.63.0, `headless: true`
-- Proxy: none by default; Apify Residential US when the caller enables it or supplies proxy URLs
+- Auth: none
+- Client: Node `fetch` (undici), browser-like headers, no browser, no cookies
+- Proxy: none by default; optional Apify Proxy or custom proxy URLs
 - Pagination: `page` query parameter
 - Extraction path: `window.DATA.doctor_list_props.doctorPage.results`
 - Decision: **selected**
 
-### Confirmed enrichment source
+Verified 2026-12-08 on Apify build 1.0.6, both with no proxy and with Apify Proxy:
+HTTP `200`, payload present, 10 doctors per page, `total_pages` 1000, `count` 25204.
+
+### Enrichment source
 
 - Endpoint: `https://www.ratemds.com/api/specialty/`
-- Method: `GET`
 - Response: JSON with 65 specialty records (`id`, `slug`, `name`)
-- Verified 2026-11-13: `200`, 65 records, no challenge
-- Usage: joins `specialty_id` and `specialty_api_name`; fetched through the same browser
-  context so it shares the session and egress IP
-- Decision: selected for enrichment only
+- Verified 2026-12-08: `200`, 65 records, no challenge
+- Usage: joins `specialty_id` and `specialty_api_name`
 
 ## Request contract
 
-- `specialty` and `location` build the listing URL when no `startUrl` is supplied;
-  `location` maps to the site's `city` parameter, because a `location` parameter is ignored.
-- A supplied `startUrl` is authoritative. It is used as supplied, and `specialty` and
-  `location` contribute nothing to the request, including the schema default.
-- Listing URLs must use the canonical `www.ratemds.com` host. The apex `ratemds.com`
-  host issues a `302` that drops the query string and serves the generic, unfiltered
-  listing, so `startUrl` values are canonicalized to `www`.
-- No custom request headers, cookies, or tokens are stored or replayed. The browser
-  generates them, and the page's own JavaScript solves the proof-of-work challenge.
-- Status is not a success signal: the Client Challenge is served as HTTP `200`. The actor
-  requires the `doctor_list_props` marker and a `doctorPage.results` array before parsing.
-- From a non-supported region the same URL returns `202` with `POW_CHALLENGE_DATA` and no
-  listing (verified 2026-11-13). That is a regional block, not an empty search.
+- `specialty` and `location` build the listing URL when no `startUrl` is supplied.
+  `location` maps to the site's `city` parameter; a `location` parameter is ignored.
+- A supplied `startUrl` is authoritative. `specialty` and `location` then contribute
+  nothing, including the schema default.
+- Listing URLs use the canonical `www.ratemds.com` host. The apex host issues a `302`
+  that drops the query string and serves the unfiltered listing.
+- Headers that are sent: `user-agent` (desktop Chrome), `accept` (HTML), `accept-language`.
+  No cookies, tokens, client hints, or referer are sent.
+- Status is not a success signal by itself. The actor requires the `doctor_list_props`
+  marker and a `doctorPage.results` array before parsing a `200`.
 
 ## Response shape
 
@@ -87,7 +55,7 @@ count, results: [...] } }`. One redacted doctor:
   "full_name": "Dr. Zahra Mazanderani (Dr.TCM)",
   "specialty": "acupuncturist",
   "specialty_name": "Acupuncturist",
-  "rating": { "average": 4.993589743589744, "count": 390 },
+  "rating": { "average": 4.9936224489795915, "count": 392 },
   "url": "/doctor-ratings/zahra-mazanderani-vancouver-bc-ca/",
   "verified": true,
   "accepting_patients": true,
@@ -112,15 +80,15 @@ count, results: [...] } }`. One redacted doctor:
 
 ## Pagination
 
-- `page` is a 1-based query parameter. `doctorPage.current_page`, `total_pages`, and
-  `count` describe the current search.
-- The first page of a run is loaded in the browser, which also clears both challenges.
-  Later pages are fetched over HTTP through the same browser context, which reuses the
-  clearance cookies and the same egress IP. They run with bounded concurrency (5).
-- The run stops at `results_wanted`, at `max_pages`, or when the site returns no more
-  physicians. `max_pages` is a hard cap and is not raised to reach `results_wanted`.
-- On an empty page (`results` array present, zero items) the run logs one warning and
-  stops instead of throwing.
+- `page` is 1-based. `doctorPage.current_page`, `total_pages`, and `count` describe the
+  search. `page=1000` still returns 10 doctors, so the site does not short-circuit deep
+  pages.
+- Every page goes through the same HTTP client with a bounded concurrency of 5.
+- The run stops at `results_wanted`, at `max_pages`, or when a page returns no doctors.
+  `max_pages` is a hard cap and is not raised to reach `results_wanted`.
+- When the first page fails, the actor retries it with a fresh proxy session id and then
+  fails the run. A later page that fails marks the run failed after the earlier pages are
+  pushed.
 
 ## Field mapping -> dataset fields
 
@@ -139,40 +107,46 @@ count, results: [...] } }`. One redacted doctor:
 | `doctorPage.current_page`, `total_pages`, `count` | `page`, `total_pages`, `total_results` |
 | request URL and position | `list_page_url`, `page_rank`, `scraped_at` |
 
-Every dataset field maps to a payload path. The run on 2026-11-13 emitted 20 of 20 records
-with name, specialty, rating, review count, profile URL, city, address, and phone filled.
-`website` appeared on 18 of 20 records, coordinates on 18 of 20, `accepting_patients` on
-17 of 20, `clinic_hours` on 7 of 20, and `zocdoc_doctor_profile_url` on 1 of 20.
+Run `F0LZZ3dehOush14eL` (2026-12-08, no proxy) emitted 20 unique records with 53 fields
+each: name, specialty, rating, review count, profile URL, city, province, address, clinic
+locations, and clinic hours were filled.
 
-## Evidence matrix
+## Rejected candidates (and why)
 
-| Candidate | Client / profile | Observed response | Required fields | Pagination | Decision |
-|---|---|---|---|---|---|
-| Listing page | impit `chrome` | `202` PoW then replay `302`/`406`; `200` Client Challenge for most IPs | 0 | Not reached | Rejected (JS Client Challenge) |
-| Listing page | impit `firefox` | Same challenge sequence | 0 | Not reached | Rejected |
-| Listing page | impit `ios18` (mobile) | Same challenge sequence | 0 | Not reached | Rejected |
-| Listing page | impit `okhttp`, `okhttp4` (Android app) | Immediate `302`; no app endpoint | 0 | Not reached | Rejected |
-| Listing page | got-scraping | PoW re-issued; no listing payload | 0 | Not reached | Rejected |
-| Listing page | Patchright Chrome, local IP (Pakistan) | `202` PoW then `406` on dynamic listing URLs | 0 | Not reached | Rejected (regional `406`) |
-| Listing page | Patchright Chrome, Apify container, no proxy | `202` PoW then `200` with `doctor_list_props`; 0.0 B proxy transfer | 20 in 2 pages | `page` works (p1/p2 distinct) | **Selected (default)** |
-| Listing page | Patchright Chrome + Apify US residential | `202` PoW then `200` with `doctor_list_props` | 60 | `page` works (p1/p2 distinct) | Fallback when runs return no listings |
-| Listing page | impit + Apify US residential | Occasional `200`; usually `200` Client Challenge or `406` | intermittent | Not reached | Rejected (unreliable) |
-| Listing page | Generic `/best-doctors/` (no filter) | `200` but mixed specialties | wrong data | `page` `406` | Rejected |
-| Location filter | `?location=Toronto` | Ignored; returns global results | wrong scope | n/a | Rejected |
-| Location filter | `?city=Toronto` | `200`, count `933`, cities `Toronto`/`Oakville` | correct scope | `page` works | **Selected** |
-| Specialty metadata | Browser context GET `/api/specialty/` | `200` JSON, 65 records | `id`, `slug`, `name` | None | Selected for enrichment |
+| Candidate | Client / profile | Observed response | Decision |
+|---|---|---|---|
+| Listing page | Browser (Patchright Chrome, headful and headless, real GPU) | `202` PoW solved, then `200` from a lightweight page variant with no `doctor_list_props` | Rejected: no payload |
+| Listing page | Browser with Apify proxy (datacenter, US residential) | `202` challenge loop, sometimes `200` with no payload, eventually `429` | Rejected: flaky and no payload |
+| Listing page | `got-scraping` with default header generator | `202` on every listing URL, from Apify egress, Apify datacenter proxy, and a local IP | Rejected: challenged |
+| Listing page | Plain `fetch` from a local IP in Pakistan | `406` on uncached URLs in the morning, `200` with payload later the same day | Selected (works from several networks) |
+| Listing page | Plain `fetch`, Apify egress, no proxy | `200` with `doctor_list_props`, 10 doctors | **Selected** |
+| Listing page | Plain `fetch` + Apify datacenter proxy | `200` with `doctor_list_props`, 10 doctors | Selected (proxy option) |
+| AMP listing (`/amp/best-doctors/...`) | Plain HTTP | `202` PoW challenge, no body | Rejected |
+| `/api/doctors/search/` | Plain HTTP | `403 {"detail":"Authentication credentials were not provided."}` | Rejected: needs auth |
+| `/api/location-search/` | Plain HTTP | `200` JSON, 6366 locations for "Toronto" | Not needed by the actor |
+| `/api/geoip/` | Plain HTTP | `200` JSON | Not needed |
+| Location filter | `?location=Toronto` | Ignored, returns global results | Rejected |
+| Location filter | `?city=Toronto` | `200`, `count` 932, Toronto results | **Selected** |
 
-Re-verified 2026-11-13: the local-IP probe still returns `202` with `POW_CHALLENGE_DATA`
-and no listing payload, and `/api/specialty/` still returns 65 records. The Apify container
-without a proxy produced 20 records from 2 pages at 11:04 UTC; the residential run produced
-20 records from 2 pages at 10:51 UTC.
+### Client matrix, tested 2026-12-08
 
-### Why impit conversion does not apply
+One change per row, same URL `?specialty=acupuncturist&page=1`.
 
-The rebuild procedure normally ends with an impit conversion and a browser-profile matrix.
-This target rejects every HTTP-only client at the challenge layer, so the browser is not a
-fallback, it is the only working source. The matrix above is the record of that test.
-Re-test impit only if the challenge layer disappears; today it has not.
+| # | Client | Network | Result |
+|---|---|---|---|
+| 1 | `fetch`, browser-like headers | Apify egress, no proxy | `200`, payload, 10 doctors |
+| 2 | `fetch`, browser-like headers | Apify datacenter proxy | `200`, payload, 10 doctors |
+| 3 | `got-scraping`, generated headers | Apify datacenter proxy | `202` challenge |
+| 4 | Browser (Patchright, channel Chrome) | Apify datacenter proxy | navigation timeout, then `202`/`429` |
+| 5 | Browser, headful, real GPU | local IP | `202` solved, reload `406` |
+| 6 | `fetch`, browser-like headers | local IP, morning | `406` on uncached URLs |
+| 7 | `fetch`, browser-like headers | local IP, later the same day | `200`, payload, 10 doctors |
+
+The winning row is 1. Row 2 confirms the proxy path, and row 7 confirms the same client
+works from a local IP. Rows 3 and 4 fail on the request fingerprint, not on the network.
+The challenge is a SHA-256 proof-of-work served by Varnish (`window.POW_CHALLENGE_DATA`)
+and it is only issued to clients the site does not accept; the actor never solves it, and
+fails with an explicit message when it appears.
 
 ## Output correctness guard
 
@@ -185,18 +159,19 @@ is requested, every record on the page must match it; otherwise the page is reje
 
 | Date | Symptom | Cause | Fix | Check that now catches it |
 |---|---|---|---|---|
-| 2026-11-13 | Build 1.0.1 run failed: `Executable doesn't exist at /pw-browsers/chromium_headless_shell-1248` | `patchright: ^1.63.0` resolved to 1.64.3, which needs browser build 1248, but the `apify/actor-node-playwright-chrome:22-1.63.0` image ships the 1.63 browsers | Pinned `patchright` to exact `1.63.0` | Cloud build then run, run `k7RRscphREkwlYWJr` SUCCEEDED |
-| 2026-11-13 | A run with no usable listing logged an error but exited `0`, so it reported SUCCEEDED with an empty dataset | `Actor.exit()` in `finally` set exit code 0 after the failure was thrown | Failure path now closes the browser and calls `Actor.fail()` | Local run exits `1`; cloud build failure reported FAILED |
-| 2026-11-13 | `max_pages` was ignored when `results_wanted` implied more pages | Code raised the cap to `ceil(results_wanted / 10)` | Cap is respected as documented | Unit test on page math plus cloud run with `max_pages: 2` used pages 1 and 2 of 1000 |
-| 2026-11-13 | Runtime read the root `INPUT.json` fixture when local input was empty | A local-only fallback in `loadInput()` | Removed; input comes from `Actor.getInput()` only, local test input lives in `storage/key_value_stores/default/INPUT.json` | Code review; `INPUT.json` deleted from the repo |
+| 2026-11-13 | Build 1.0.1 run failed: `Executable doesn't exist at /pw-browsers/chromium_headless_shell-1248` | `patchright: ^1.63.0` resolved to 1.64.3, which needs browser build 1248, while the image ships 1.63 browsers | Pinned `patchright` to exact `1.63.0` | Cloud build then run `k7RRscphREkwlYWJr` SUCCEEDED |
+| 2026-11-13 | A run with no usable listing logged an error but exited `0` | `Actor.exit()` in `finally` set exit code 0 after the failure was thrown | Failure path now calls `Actor.fail()` | Local run exits `1`; cloud failures report FAILED |
+| 2026-11-13 | `max_pages` was ignored when `results_wanted` implied more pages | Code raised the cap | Cap is respected | Unit test on page math; cloud run with `max_pages: 2` |
+| 2026-11-13 | Runtime read a root `INPUT.json` fixture | Local-only fallback in `loadInput()` | Removed; input comes from `Actor.getInput()` | Code review |
+| 2026-12-08 | Every run failed with `No usable payload ... (attempt 1/4)` at 45 s per page; three attempts, then FAILED | The site now serves a lightweight page variant without `window.DATA.doctor_list_props` to browsers, and challenges the browser with a PoW gate. The actor waited for a payload that no longer appears in the browser DOM | Dropped the browser and `patchright`; the listing is fetched over plain HTTP, which still receives the payload variant | Run `F0LZZ3dehOush14eL` SUCCEEDED with 20 records; local run against a blocked IP fails in under 10 s with the HTTP status in the message |
+| 2026-12-08 | `got-scraping` returned `202` for every listing URL while `fetch` returned `200` on the same proxy | Request fingerprint: generated client hints plus HTTP/2 are challenged; a plain HTTP/1.1 request with UA/Accept/Accept-Language is served the payload | Replaced `got-scraping` with undici `fetch` and a fixed header set | Same-run comparison in the client matrix above |
 
-Verification runs on build 1.0.3, all with a non-empty dataset:
+Verification runs on build 1.0.6, 2026-12-08:
 
 | Run | Input | Result |
 |---|---|---|
-| `dtmYTcrhwPnvuUKMk` | `{}` on build 1.0.4, schema default proxy off | SUCCEEDED, 20 records, 18 s, 0.0 B proxy transfer |
-| `4dvSJNeyO2fCNJ7gg` | `{}` plus `useApifyProxy: false` | SUCCEEDED, 20 records, 22 s, $0.005, 0.0 B proxy transfer |
-| `9SKIOqaDVVFkAzCbo` | `{}` (schema default specialty) | SUCCEEDED, 20 records, 21 s, build 1.0.3 |
-| `k7RRscphREkwlYWJr` | `{}` (schema default specialty) | SUCCEEDED, 20 records, pages 1-2, 34 s, $0.032 |
-| `fJuDeipJ1dpLyVlYl` | `specialty=acupuncturist`, `location=Toronto` | SUCCEEDED, 20 records, cities Toronto/Warkworth/Oakville |
-| `V73GJ8JJFbNX2ejrt` | `startUrl=.../?specialty=dentist&city=Ottawa` | SUCCEEDED, 10 records, specialty dentist, cities Ottawa/Nepean; the specialty default was not applied |
+| `18tK1rgaUvU0yOulU` | build 1.0.5, `got-scraping`, no proxy | FAILED, `202` challenge on every attempt |
+| `QCUmQx2vIO93P2CQR` | build 1.0.5, `got-scraping`, Apify Proxy | FAILED, `202` challenge on every attempt |
+| `ASIM7Y15Gx7UZVnls` | build 1.0.6, `fetch`, Apify Proxy US | SUCCEEDED, 20 records, 13 s |
+| `F0LZZ3dehOush14eL` | build 1.0.6, `fetch`, no proxy | SUCCEEDED, 20 records, 0.3 s |
+| `vw49YBcmwBbf0JXTv` | build 1.0.6, health-test input `{"specialty":"acupuncturist"}`, no proxy | SUCCEEDED, 20 unique records from pages 1-2, 4.8 s |

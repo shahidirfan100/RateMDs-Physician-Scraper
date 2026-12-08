@@ -1,5 +1,5 @@
 import { Actor, log } from 'apify';
-import { chromium } from 'patchright';
+import { ProxyAgent } from 'undici';
 
 import {
     BASE_URL,
@@ -16,18 +16,13 @@ import {
 const DEFAULT_RESULTS_WANTED = 20;
 const DEFAULT_MAX_PAGES = 10;
 const MAX_SESSION_RETRIES = 3;
-const NAVIGATION_TIMEOUT_MS = 90_000;
-const PAYLOAD_TIMEOUT_MS = 45_000;
-const HTTP_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 30_000;
 const HTTP_CONCURRENCY = 5;
 const HTTP_RETRY_ATTEMPTS = 3;
 // shortcut: a long Retry-After is capped at 8s, raise the cap if the target starts sending minute-scale waits.
 const MAX_BACKOFF_MS = 8_000;
 const PUSH_BATCH_SIZE = 25;
 const RETRYABLE_HTTP_STATUS = new Set([429, 500, 502, 503, 504]);
-const BLOCKED_RESOURCE_TYPES = new Set(['image', 'font', 'media']);
-const BLOCKED_REQUEST_PATTERN =
-    /(doubleclick\.net|googletagmanager\.com|google-analytics\.com|googlesyndication\.com|googleadservices\.com|amazon-adsystem\.com|pubmatic\.com|rubiconproject\.com|openx\.net|adnxs\.com|casalemedia\.com|adlightning\.com|adsrvr\.org|the-ozone-project\.com|openwebmp\.com|yellowblue\.io|ay\.delivery|htplayground\.com|hotjar\.com|clarity\.ms|facebook\.net|scorecardresearch\.com|moatads\.com|agkn\.com|criteo\.com|taboola\.com|outbrain\.com|adform\.net|smartadserver\.com|bidswitch\.net|sharethrough\.com|yieldmo\.com|triplelift\.com|teads\.tv|1rx\.io|3lift\.com)/i;
 
 const delay = (ms) =>
     new Promise((resolve) => {
@@ -40,15 +35,6 @@ const getBackoffMs = (attempt, retryAfter) => {
         return Math.min(MAX_BACKOFF_MS, retryAfterSeconds * 1000);
     }
     return Math.min(MAX_BACKOFF_MS, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
-};
-
-const toProxyOption = (proxyUrl) => {
-    const parsed = new URL(proxyUrl);
-    return {
-        server: `${parsed.protocol}//${parsed.host}`,
-        username: decodeURIComponent(parsed.username),
-        password: decodeURIComponent(parsed.password),
-    };
 };
 
 const createProxyConfiguration = async (input) => {
@@ -75,87 +61,64 @@ const createProxyConfiguration = async (input) => {
     return { configuration: undefined, source: 'none' };
 };
 
-const openSession = async ({ proxyConfiguration }) => {
-    const sessionId = `ratemds_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+let sessionCounter = 0;
+
+// A plain HTTP/1.1 client with a browser-like header set; the target answers this
+// directly with the listing HTML, while a real browser or an inconsistent client
+// header set gets the proof-of-work challenge instead.
+const createHttpClient = async (proxyConfiguration) => {
+    // A fresh session id gives a different proxy IP, which is what a block needs to clear.
+    sessionCounter += 1;
+    const sessionId = `ratemds_${Date.now()}_${sessionCounter}`;
     const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl(sessionId) : undefined;
-    const browser = await chromium.launch({
-        headless: true,
-        ...(proxyUrl ? { proxy: toProxyOption(proxyUrl) } : {}),
-    });
-    const context = await browser.newContext();
+    const dispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined;
 
-    await context.route('**/*', (route) => {
-        const resourceType = route.request().resourceType();
-        if (BLOCKED_RESOURCE_TYPES.has(resourceType)) return route.abort();
-        if (BLOCKED_REQUEST_PATTERN.test(route.request().url())) return route.abort();
-        return route.continue();
-    });
+    const client = async (url) => {
+        const response = await fetch(url, {
+            headers: {
+                'user-agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
+                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'accept-language': 'en-US,en;q=0.9',
+            },
+            ...(dispatcher ? { dispatcher } : {}),
+            redirect: 'follow',
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        return { statusCode: response.status, body: await response.text(), headers: response.headers };
+    };
 
-    const page = await context.newPage();
-    return { browser, context, page, sessionId };
+    return client;
 };
 
-const waitForPayloadScript = async (page, timeoutMs) => {
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < timeoutMs) {
-        try {
-            const found = await page.evaluate(() =>
-                [...document.querySelectorAll('script')].some((script) =>
-                    script.textContent.includes('window.DATA.doctor_list_props'),
-                ),
-            );
-            if (found) return true;
-        } catch {
-            // Navigation or challenge reload in progress; retry.
-        }
-        await delay(1000);
-    }
-    return false;
-};
-
-const extractPayloadFromPage = async (page) => {
-    const scriptText = await page.evaluate(() => {
-        const script = [...document.querySelectorAll('script')].find((element) =>
-            element.textContent.includes('window.DATA.doctor_list_props'),
-        );
-        return script ? script.textContent : null;
-    });
-    if (!scriptText) return null;
-
-    return parsePagePayload(extractDoctorListProps(scriptText));
-};
-
-const fetchListingPage = async (page, listUrl) => {
-    await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
-    const ready = await waitForPayloadScript(page, PAYLOAD_TIMEOUT_MS);
-    if (!ready) return null;
-
-    return extractPayloadFromPage(page);
-};
-
-const fetchListingPageViaHttp = async (context, listUrl) => {
+// The target answers a plain HTTP client with either the listing HTML or a bot wall
+// (202 proof-of-work challenge, 403/406 block, 429 rate limit). Only the last two are worth retrying.
+const fetchListingPage = async (client, listUrl) => {
     for (let attempt = 1; attempt <= HTTP_RETRY_ATTEMPTS; attempt += 1) {
         try {
-            const response = await context.request.get(listUrl, { timeout: HTTP_TIMEOUT_MS });
-            const status = response.status();
+            const response = await client(listUrl);
+            const status = response.statusCode;
 
             if (status === 200) {
-                const html = await response.text();
-                const payload = parsePagePayload(extractDoctorListProps(html));
-                if (!payload) log.warning(`HTTP 200 without a doctor payload for ${listUrl}.`);
-                return payload;
-            }
-
-            if (!RETRYABLE_HTTP_STATUS.has(status)) {
-                log.warning(`HTTP ${status} for ${listUrl}.`);
+                const payload = parsePagePayload(extractDoctorListProps(response.body));
+                if (payload) return payload;
+                log.warning(`HTTP 200 without a doctor payload for ${listUrl} (${response.body.length} bytes).`);
                 return null;
             }
 
-            if (attempt === HTTP_RETRY_ATTEMPTS) {
-                log.warning(`HTTP ${status} for ${listUrl} after ${attempt} attempts.`);
+            if (status === 202 || status === 403 || status === 406) {
+                log.warning(
+                    `RateMDs returned HTTP ${status} for ${listUrl}; the request was challenged or blocked, ` +
+                        'which this client cannot solve. Enable Apify Proxy or a residential proxy country that the site accepts.',
+                );
                 return null;
             }
-            await delay(getBackoffMs(attempt, response.headers()['retry-after']));
+
+            if (!RETRYABLE_HTTP_STATUS.has(status) || attempt === HTTP_RETRY_ATTEMPTS) {
+                log.warning(`HTTP ${status} for ${listUrl} after ${attempt} attempt(s).`);
+                return null;
+            }
+            await delay(getBackoffMs(attempt, response.headers.get('retry-after')));
         } catch (error) {
             if (attempt === HTTP_RETRY_ATTEMPTS) {
                 log.warning(`HTTP request failed for ${listUrl}: ${error.message}`);
@@ -183,17 +146,17 @@ const mapWithConcurrency = async (items, limit, mapper) => {
     return results;
 };
 
-const fetchSpecialtyMap = async (session) => {
+const pageFetcher = (client) => (url) => fetchListingPage(client, url);
+
+const fetchSpecialtyMap = async (client) => {
     const specialtyMap = new Map();
     try {
-        const response = await session.context.request.get(`${BASE_URL}/api/specialty/`, {
-            timeout: NAVIGATION_TIMEOUT_MS,
-        });
-        if (!response.ok()) {
-            log.warning(`Could not load /api/specialty/ metadata: HTTP ${response.status()}`);
+        const response = await client(`${BASE_URL}/api/specialty/`);
+        if (response.statusCode !== 200) {
+            log.warning(`Could not load /api/specialty/ metadata: HTTP ${response.statusCode}`);
             return specialtyMap;
         }
-        const payload = await response.json();
+        const payload = JSON.parse(response.body);
         for (const item of payload?.results ?? []) {
             const slug = strOrNull(item?.slug);
             if (!slug) continue;
@@ -209,7 +172,6 @@ const fetchSpecialtyMap = async (session) => {
 
 await Actor.init();
 
-let session = null;
 const pendingRecords = [];
 
 const flushPending = async () => {
@@ -233,54 +195,19 @@ try {
         startUrls,
         resultsWanted,
         maxPages,
-        extractionSource: 'window.DATA.doctor_list_props (rendered listing payload)',
+        extractionSource: 'window.DATA.doctor_list_props (HTTP listing payload)',
         auxiliaryApiEndpoints: ['/api/specialty/'],
         proxySource,
-        browserNeeded: true,
     });
 
-    session = await openSession({ proxyConfiguration });
-    const specialtyMap = await fetchSpecialtyMap(session);
+    let client = await createHttpClient(proxyConfiguration);
+    const specialtyMap = await fetchSpecialtyMap(client);
 
     let pushedCount = 0;
     let duplicateCount = 0;
     let sawValidListingResponse = false;
     let listingFailure = null;
-    let sessionCleared = false;
     const pushedKeys = new Set();
-
-    const closeSession = async () => {
-        if (!session) return;
-        const current = session;
-        session = null;
-        await current.browser.close().catch(() => {});
-    };
-
-    const rotateSession = async () => {
-        await closeSession();
-        session = await openSession({ proxyConfiguration });
-        sessionCleared = false;
-    };
-
-    const ensureSession = async () => {
-        if (!session) {
-            session = await openSession({ proxyConfiguration });
-            sessionCleared = false;
-        }
-        return session;
-    };
-
-    const browserGetPayload = async (listUrl) => {
-        const current = await ensureSession();
-        const payload = await fetchListingPage(current.page, listUrl).catch(() => null);
-        if (payload) sessionCleared = true;
-        return payload;
-    };
-
-    const httpGetPayload = async (listUrl) => {
-        if (!sessionCleared) return null;
-        return fetchListingPageViaHttp(session.context, listUrl);
-    };
 
     const processPayload = async (payload, listUrl, requestedSpecialty) => {
         const mismatched = requestedSpecialty
@@ -345,14 +272,11 @@ try {
             return url.href;
         };
 
-        // The first page establishes browser clearance; remaining pages reuse it over HTTP.
         let firstPayload = null;
         let lastError = null;
         for (let attempt = 0; attempt <= MAX_SESSION_RETRIES; attempt += 1) {
-            await ensureSession();
             try {
-                firstPayload = await httpGetPayload(urlForPage(firstPage));
-                if (!firstPayload) firstPayload = await browserGetPayload(urlForPage(firstPage));
+                firstPayload = await fetchListingPage(client, urlForPage(firstPage));
             } catch (error) {
                 lastError = error;
             }
@@ -362,7 +286,7 @@ try {
                 `No usable payload for ${urlForPage(firstPage)} (attempt ${attempt + 1}/${MAX_SESSION_RETRIES + 1}); rotating proxy session.${lastError ? ` Last error: ${lastError.message}` : ''}`,
             );
             await delay(getBackoffMs(attempt + 1));
-            await rotateSession();
+            client = await createHttpClient(proxyConfiguration);
         }
 
         if (!firstPayload) {
@@ -389,18 +313,14 @@ try {
         if (!remainingPages.length) continue;
 
         const urls = remainingPages.map((pageNumber) => urlForPage(pageNumber));
-        log.info(`Fetching ${urls.length} listing pages via HTTP (concurrency ${HTTP_CONCURRENCY}).`);
-        const fetched = await mapWithConcurrency(urls, HTTP_CONCURRENCY, (url) => httpGetPayload(url));
+        log.info(`Fetching ${urls.length} listing pages (concurrency ${HTTP_CONCURRENCY}).`);
+        const fetched = await mapWithConcurrency(urls, HTTP_CONCURRENCY, pageFetcher(client));
 
         for (let i = 0; i < remainingPages.length; i += 1) {
             if (pushedCount >= resultsWanted) break;
             const pageNumber = remainingPages[i];
             const listUrl = urls[i];
-            let payload = fetched[i];
-            if (!payload) {
-                log.warning(`HTTP fetch failed for ${listUrl}; falling back to the browser.`);
-                payload = await browserGetPayload(listUrl);
-            }
+            const payload = fetched[i];
             if (!payload) {
                 listingFailure = new Error(`No usable physician listing payload for ${listUrl}`);
                 log.error(`RateMDs did not return a usable physician listing for ${listUrl}.`);
@@ -428,13 +348,8 @@ try {
     log.info(`Finished. Pushed ${pushedCount} unique records. Skipped ${duplicateCount} duplicate records.`);
 } catch (error) {
     await flushPending().catch(() => {});
-    if (session) {
-        await session.browser.close().catch(() => {});
-        session = null;
-    }
     // Actor.exit() would report success, so a run without any usable listing must fail.
     await Actor.fail(`RateMDs run failed: ${error.message}`);
 } finally {
-    if (session) await session.browser.close().catch(() => {});
     await Actor.exit();
 }
